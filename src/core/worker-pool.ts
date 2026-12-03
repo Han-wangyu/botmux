@@ -21224,9 +21224,9 @@ function executionPolicyFor(appId: string) {
   return resolveExecutionConcurrencyPolicy(readGlobalConfig().executionConcurrency, botExecutionConcurrency);
 }
 const executionCapacityPublished = new WeakMap<DaemonSession, string>();
-function refreshExecutionCapacityOwner(ds: DaemonSession): void {
+function refreshExecutionCapacityOwner(ds: DaemonSession, retainedSessionIds?: ReadonlySet<string>): void {
   const id = ds.session.sessionId;
-  if (executionCapacitySessionOwners.get(id) !== ds) return;
+  if (executionCapacitySessionOwners.get(id) !== ds || retainedSessionIds?.has(id)) return;
   const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[id];
   if (record?.token || record?.pending.length || executionCapacityObservations.get(ds)?.length) return;
   executionCapacitySessionOwners.delete(id);
@@ -21235,11 +21235,11 @@ function refreshExecutionCapacityOwner(ds: DaemonSession): void {
     executionCapacityAdoptWaiters.delete(`${id}:${request.id}`);
   }
 }
-function publishExecutionCapacity(ds: DaemonSession): void {
+function publishExecutionCapacity(ds: DaemonSession, retainedSessionIds?: ReadonlySet<string>): void {
   const fresh = sessionStore.getOwnedSession(ds.session.sessionId);
   if (fresh) ds.session.executionCapacity = fresh.executionCapacity;
   const value = JSON.stringify(ds.session.executionCapacity ?? null);
-  refreshExecutionCapacityOwner(ds);
+  refreshExecutionCapacityOwner(ds, retainedSessionIds);
   if (executionCapacityPublished.get(ds) === value) return;
   executionCapacityPublished.set(ds, value);
   dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
@@ -21440,6 +21440,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
     const admissions: Array<NonNullable<ReturnType<typeof dequeueExecutionCapacity>>> = [];
     const notices: Array<{ ds: DaemonSession; notice: NonNullable<ReturnType<typeof claimExecutionCapacityQueueNotice>> }> = [];
     const rejectedSubjects: Array<{ driver: NonNullable<ReturnType<typeof executionCapacitySubjectDriver>>; reason: string }> = [];
+    const retainedSessionIds = new Set<string>();
     sessionStore.runExecutionCapacityHousekeeping(appId, () => {
       if (policy.enabled) seedLiveExecutionCapacity(appId);
       for (let count = 0; count < maxDispatch; count++) {
@@ -21472,6 +21473,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
         }
       }
       for (const record of Object.values(records)) {
+        if (record.token || record.pending.length) retainedSessionIds.add(record.sessionId);
         if (record.phase !== 'waiting_for_capacity' || record.queueNotice?.state !== 'pending') continue;
         const ds = findActiveBySessionId(record.sessionId) ?? executionCapacitySessionOwners.get(record.sessionId);
         if (!ds || ds.larkAppId !== appId || !callbacks) continue;
@@ -21479,7 +21481,9 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
         if (notice) notices.push({ ds, notice });
       }
     });
-    for (const ds of executionCapacitySessionOwners.values()) if (ds.larkAppId === appId) publishExecutionCapacity(ds);
+    // A transaction can prove that an owner should be kept without another
+    // full ledger read. Possible retirements still check the current record.
+    for (const ds of executionCapacitySessionOwners.values()) if (ds.larkAppId === appId) publishExecutionCapacity(ds, retainedSessionIds);
     for (const { ds, notice } of notices) notifyExecutionCapacityQueue(ds, notice);
     for (const { driver, reason } of rejectedSubjects) driver.rejected?.(reason);
     // The reservation batch is committed before any external spawn/IPC/send.

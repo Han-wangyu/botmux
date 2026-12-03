@@ -203,16 +203,13 @@ function endTick(claimStart: number): TickFrame {
   return { ...frame, getInventory, noticeClaims };
 }
 function tickReadBudget(retainedOwners: number) {
-  // Actual native inventory: batch = occupancy + ledger (2 GETs);
-  // publish/refresh = table-existence + fresh ledger (2 GETs per retained owner).
-  // Fixed fixture responsibility (0, or L1 + W8), NEVER historical H or a
-  // production-reported owner count. Equal projections need zero current-row GETs.
-  return { retainedOwners, batchGets: 2, getsPerRetainedOwner: 2,
-    perTick: 2 + 2 * retainedOwners, perTenTicks: 10 * (2 + 2 * retainedOwners), currentRowGets: 0 };
+  // These stable fixtures keep every tracked owner through a token or pending
+  // input. The batch occupancy and ledger reads suffice for all of them.
+  return { retainedOwners, batchGets: 2, perTick: 2, perTenTicks: 20, currentRowGets: 0 };
 }
 function assertTickReads(frame: TickFrame, retainedOwners: number) {
   const budget = tickReadBudget(retainedOwners);
-  expect.soft(frame.counts.get, `${frame.label}: actual GET executions are bounded independently of H`).toBeLessThanOrEqual(budget.perTick);
+  expect.soft(frame.counts.get, `${frame.label}: actual GET executions are bounded independently of history and retained owners`).toBeLessThanOrEqual(budget.perTick);
   expect.soft(Object.values(frame.getInventory).reduce((sum, count) => sum + count, 0),
     `${frame.label}: native GET inventory accounts for every execution`).toBe(frame.counts.get);
   const currentRowGets = Object.entries(frame.getInventory).filter(([sql]) => /\bFROM\s+(?:sessions|contracts)\b/i.test(sql))
