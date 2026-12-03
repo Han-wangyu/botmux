@@ -294,6 +294,7 @@ import {
   markReadonlyTaskContinuationInterruptedByRestart,
   forkAdoptWorker,
   forkWorker,
+  resumeExecutionCapacityQueue,
   setActiveSessionSafe,
 } from '../src/core/worker-pool.js';
 import { announceSessionRow } from '../src/core/session-activity.js';
@@ -348,6 +349,13 @@ function makeActivePersistentSession(rootMessageId: string, backendType: 'tmux' 
   sessionStore.updateSession(s);
   return s; // left active
 }
+
+it('resumes execution capacity after an empty restore', async () => {
+  vi.mocked(resumeExecutionCapacityQueue).mockClear();
+  await restoreActiveSessions(new Map());
+  expect(resumeExecutionCapacityQueue).toHaveBeenCalledOnce();
+  expect(forkWorker).not.toHaveBeenCalled();
+});
 
 describe('restoreActiveSessions — recovery persistence isolation', () => {
   it.each([false, true])('exposes an unregistered queued row without changing the ledger or its healthy neighbor (shared anchor %s)', async sharedAnchor => {

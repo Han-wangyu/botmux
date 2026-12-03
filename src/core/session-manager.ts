@@ -3510,6 +3510,7 @@ export async function restoreActiveSessions(
 
   if (active.length === 0) {
     logger.info('No active sessions to restore');
+    resumeExecutionCapacityQueue();
     const notices = [...principalLaneStartupNotices, ...xpiQuarantineNotices];
     return notices.length > 0 ? notices : undefined;
   }
