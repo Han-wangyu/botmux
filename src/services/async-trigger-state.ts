@@ -121,6 +121,7 @@ export interface AsyncStateInputs {
 }
 
 export const HOST_MEMORY_ADMISSION_REJECTED = 'host_memory_admission_rejected';
+export const EXECUTION_CAPACITY_WAIT_EXPIRED = 'capacity_wait_expired';
 
 export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse {
   const { sessionId, chatId } = inp;

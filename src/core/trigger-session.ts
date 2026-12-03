@@ -18,7 +18,8 @@ import { plannedOpeningBackendType } from './opening-backend.js';
 import { withLarkTurnIdempotency } from './lark-turn-idempotency.js';
 import * as sessionStore from '../services/session-store.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
-import { HOST_MEMORY_ADMISSION_REJECTED, resolveAsyncTriggerState } from '../services/async-trigger-state.js';
+import { EXECUTION_CAPACITY_WAIT_EXPIRED, HOST_MEMORY_ADMISSION_REJECTED, resolveAsyncTriggerState } from '../services/async-trigger-state.js';
+import { mirrorExpiredExecutionCapacityInput } from '../services/execution-capacity-http.js';
 import * as idempotencyStore from '../services/idempotency-store.js';
 import * as groupsStore from '../services/groups-store.js';
 import * as oncallStore from '../services/oncall-store.js';
@@ -498,7 +499,8 @@ export function resolveIdempotencyHit(
   // process's own bot store, never another bot's sessions-*.json (getSession's
   // cross-file fallback could surface a foreign session and leak its chatId —
   // codex #776 round-4 finding #3).
-  const chatId = live?.chatId ?? sessionStore.getOwnedSession(hit.sessionId)?.chatId ?? '';
+  const stored = live?.session ?? sessionStore.getOwnedSession(hit.sessionId);
+  const chatId = live?.chatId ?? stored?.chatId ?? '';
   // Terminal async evidence is only trustworthy when it was written by the SAME
   // owner as the lease. A cross-bot write to the same sessionId/triggerId (codex
   // deterministically reproduced B's completed suppressing A's dispatch) is
@@ -508,7 +510,8 @@ export function resolveIdempotencyHit(
   // recordFailedStrict requires an owner), so requiring a match never rejects a
   // legitimate own record, and an unstamped legacy record is correctly not
   // trusted (a new idempotency turn has no unstamped evidence of its own).
-  const asyncRec = asyncTriggerStore.lookup(hit.sessionId, hit.triggerId);
+  const lookedUp = asyncTriggerStore.lookup(hit.sessionId, hit.triggerId);
+  const asyncRec = freshAdmission ? mirrorExpiredExecutionCapacityInput(hit.ownerLarkAppId, stored, lookedUp) : lookedUp;
   let ownedOutcome: 'pending' | 'completed' | 'failed' | 'interrupted' | undefined;
   if (asyncRec) {
     if (asyncRec.ownerLarkAppId === hit.ownerLarkAppId) {
@@ -522,7 +525,8 @@ export function resolveIdempotencyHit(
     return { kind: 'reuse', chatId, message: 'idempotency key already completed; reuse the session (poll trigger-result)' };
   }
   if (ownedOutcome === 'failed') {
-    if (freshAdmission && asyncRec?.result.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED) {
+    if (freshAdmission && (asyncRec?.result.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED
+      || asyncRec?.result.terminalErrorCode === EXECUTION_CAPACITY_WAIT_EXPIRED)) {
       const ownedLive = live?.larkAppId === hit.ownerLarkAppId ? live : undefined;
       return { kind: 'admission', response: resolveAsyncTriggerState({ sessionId: hit.sessionId,
         chatId: ownedLive?.chatId ?? sessionStore.getOwnedSession(hit.sessionId)?.chatId, liveActive: !!ownedLive,
@@ -670,7 +674,8 @@ export async function reconcileIdempotencyLeasesOnBoot(
       // foreign completed/failed on the same sessionId/triggerId must NOT let us
       // declare this owner's lease converged (codex #776 round-4 finding #3):
       // ignore it and fall through to lease-state handling.
-      const asyncRec = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
+      const lookedUp = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
+      const asyncRec = mirrorExpiredExecutionCapacityInput(ownerLarkAppId, sessionStore.getOwnedSession(record.sessionId), lookedUp);
       const outcome = (asyncRec && asyncRec.ownerLarkAppId === ownerLarkAppId) ? asyncRec.result.status : undefined;
       if (asyncRec && asyncRec.ownerLarkAppId !== ownerLarkAppId) {
         logger.warn(`[idempotency] reconcile ignoring foreign async evidence for ${record.sessionId}/${record.triggerId}: record owner=${asyncRec.ownerLarkAppId ?? '(unstamped)'} != ${ownerLarkAppId}`);
@@ -683,7 +688,8 @@ export async function reconcileIdempotencyLeasesOnBoot(
         // A refused launch settles this turn only. A different turn may have
         // subsequently used the virtual session, so do not retire it at boot.
         if (asyncRec?.result.reason === 'turn_terminal'
-          && asyncRec.result.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED) continue;
+          && (asyncRec.result.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED
+            || asyncRec.result.terminalErrorCode === EXECUTION_CAPACITY_WAIT_EXPIRED)) continue;
         // Already durable-failed, but a PREVIOUS boot may have crashed after
         // writing failed and before closing → always re-quarantine and re-attempt
         // close, so restore never re-attaches a session the caller already saw failed.

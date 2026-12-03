@@ -449,6 +449,7 @@ export function recordTerminalFailureStrict(
   failedAt: number,
   ownerLarkAppId: string,
   terminalErrorCode: string,
+  opts?: { ifPending?: true },
 ): RecordFailedStrictOutcome {
   if (!ownerLarkAppId) throw new Error('recordTerminalFailureStrict requires ownerLarkAppId');
   if (!terminalErrorCode) throw new Error('recordTerminalFailureStrict requires terminalErrorCode');
@@ -461,6 +462,7 @@ export function recordTerminalFailureStrict(
     const prev = file.results[triggerId];
     if (prev?.status === 'completed') return 'already_completed';
     if (prev?.status === 'interrupted') return 'written_failed';
+    if (opts?.ifPending && prev?.status !== 'pending') return 'written_failed';
     file.ownerLarkAppId = ownerLarkAppId;
     file.results[triggerId] = {
       status: 'failed',

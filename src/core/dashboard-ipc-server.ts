@@ -517,6 +517,7 @@ import {
   writeRoleProfileEntry,
 } from '../services/role-profile-store.js';
 import { settleFreshAsyncMemoryRejection, triggerSessionTurn } from './trigger-session.js';
+import { mirrorExpiredExecutionCapacityInput } from '../services/execution-capacity-http.js';
 import { validateTriggerRequest, type TriggerResponse } from '../services/trigger-types.js';
 import {
   listHeadlessSessions,
@@ -8282,6 +8283,12 @@ function buildAsyncTriggerLookupResponse(
       error: `no session record for: ${sessionId}`,
       message: 'no session found',
     };
+  }
+
+  try {
+    persisted = mirrorExpiredExecutionCapacityInput(cachedLarkAppId, stored, persisted);
+  } catch (err) {
+    logger.warn(`execution capacity expiry mirror failed for session=${sessionId}: ${ipcErrorText(err)}`);
   }
 
   const exactTriggerId = triggerId || ds?.latestAsyncTriggerId;

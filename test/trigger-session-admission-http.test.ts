@@ -15,6 +15,7 @@ import * as idempotencyStore from '../src/services/idempotency-store.js';
 import { outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import { reconcileIdempotencyLeasesOnBoot } from '../src/core/trigger-session.js';
 import type { DaemonSession } from '../src/core/types.js';
+import type { ExecutionConcurrencyConfig } from '../src/core/execution-capacity-policy.js';
 
 const app = 'local_admission_test';
 const gib = 1024 ** 3;
@@ -37,12 +38,12 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-async function startFixture(cliId: 'claude-code' | 'codex' = 'claude-code') {
+async function startFixture(cliId: 'claude-code' | 'codex' = 'claude-code', executionConcurrency?: ExecutionConcurrencyConfig) {
   root = mkdtempSync(join(dataDir, 'trigger-admission-'));
   config.session.dataDir = root;
   sessionStore.init(app);
   vi.spyOn(botRegistry, 'getBot').mockReturnValue({ config: {
-    apiOnly: true, cliId, larkAppId: app, larkAppSecret: '', defaultWorkingDir: root,
+    apiOnly: true, cliId, larkAppId: app, larkAppSecret: '', defaultWorkingDir: root, executionConcurrency,
   }, botName: 'Offline', botOpenId: 'ou_bench' } as ReturnType<typeof botRegistry.getBot>);
   const onMemoryAdmissionBlocked = vi.fn();
   const suppressedReply = vi.fn(async () => '');
@@ -80,6 +81,57 @@ function fakeWorker() {
     stdout: new EventEmitter(), stderr: new EventEmitter(), send: vi.fn(() => true), kill: vi.fn(() => true) });
   return child as unknown as ChildProcess;
 }
+
+const capacityWaitMs = 600_000;
+
+async function queueKeyedOpening() {
+  const fixture = await startFixture('claude-code', { enabled: true, totalPerBot: 1, maxWaitMs: capacityWaitMs });
+  const spawn = vi.fn(fakeWorker);
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+  await fixture.post('capacity-holder');
+  const opening = await fixture.post('capacity-waiter');
+  const sessionId: string = opening.body.target.sessionId;
+  const triggerId: string = opening.body.triggerId;
+  expect(opening).toMatchObject({ status: 200, body: { action: 'queued', target: { sessionId }, triggerId } });
+  expect(spawn).toHaveBeenCalledOnce();
+  const queued = sessionStore.readExecutionCapacityState(app)?.records[sessionId];
+  expect(queued).toMatchObject({ phase: 'waiting_for_capacity', pending: [{ state: 'prepared', kind: 'fork', turnId: triggerId }] });
+  expect(queued?.token).toBeUndefined();
+  expect(idempotencyStore.lookup(app, 'capacity-waiter')).toMatchObject({ state: 'attempting', sessionId, triggerId });
+  expect(await fixture.poll(sessionId, triggerId)).toMatchObject({ status: 200, body: { state: 'running', triggerId } });
+  return { ...fixture, sessionId, triggerId, spawn };
+}
+
+it.each(['poll after write fault', 'same-key retry', 'boot reconcile'] as const)('settles an expired keyed HTTP capacity waiter on %s', async observation => {
+  const { registry, sessionId, triggerId, poll, post, spawn } = await queueKeyedOpening();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + capacityWaitMs + 1);
+  try { workerPool.resumeExecutionCapacityQueue(); } finally { clock.mockRestore(); }
+  const expired = sessionStore.readExecutionCapacityState(app)?.records[sessionId];
+  expect(expired).toMatchObject({ phase: 'rejected', reason: 'capacity_wait_expired', pending: [],
+    history: [{ state: 'terminal', kind: 'fork', turnId: triggerId, outcome: 'rejected', capacityWaitExpiredAt: expect.any(Number) }] });
+  expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result.status).toBe('pending');
+  const failure = { state: 'failed', triggerId, terminalErrorCode: 'capacity_wait_expired' };
+  if (observation === 'poll after write fault') {
+    const sibling = 'trg_not_in_capacity_history';
+    asyncTriggerStore.recordPending(sessionId, sibling, Date.now(), app);
+    const fault = vi.spyOn(asyncTriggerStore, 'recordTerminalFailureStrict').mockImplementationOnce(() => { throw new Error('fixture async storage unavailable'); });
+    expect(await poll(sessionId, sibling)).toMatchObject({ status: 200, body: { state: 'running', triggerId: sibling } });
+    expect(fault).not.toHaveBeenCalled();
+    expect(await poll(sessionId, triggerId)).toMatchObject({ status: 200, body: { state: 'running', triggerId } });
+    expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result.status).toBe('pending');
+  } else if (observation === 'same-key retry') {
+    expect(await post('capacity-waiter')).toMatchObject({ status: 200, body: { ...failure, idempotent: true } });
+  } else {
+    registry.clear();
+    const quarantined = await reconcileIdempotencyLeasesOnBoot(app, 'replacement-boot');
+    expect(quarantined.has(sessionId)).toBe(false);
+    expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
+  }
+  expect(await poll(sessionId, triggerId)).toMatchObject({ status: 200, body: failure });
+  expect(await post('capacity-waiter')).toMatchObject({ status: 200, body: { ...failure, idempotent: true } });
+  expect(spawn).toHaveBeenCalledOnce();
+});
 
 it.each([
   { cliId: 'claude-code', tier: 'hard', keyed: true, available: 1024, expectedReads: 1, storageFails: false },

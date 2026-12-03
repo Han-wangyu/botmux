@@ -6,6 +6,7 @@ import type { CliTurnPayload, FrozenSessionReplyContext, Session, TrustedCaller 
 import type { ForkResumeOrTurnId, ForkWorkerOptions } from '../core/worker-pool.js';
 import type { ExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
 import { mutateExecutionCapacity, readExecutionCapacityState, freezeLegacySessionCreatorBirth, getOwnedSession } from './session-store.js';
+import { EXECUTION_CAPACITY_WAIT_EXPIRED } from './async-trigger-state.js';
 
 export type ExecutionCapacityPhase = 'reserved' | 'executing' | 'waiting_for_capacity' | 'idle' | 'reconciliation_required' | 'cancelled' | 'rejected';
 export interface ExecutionCapacityProjection {
@@ -16,6 +17,7 @@ export interface ExecutionCapacityProjection {
   reason?: string;
   pendingInputs: number;
   queuePosition?: number;
+  hasExpiredInputs?: true;
 }
 export interface CapacityQueueNotice {
   requestId: string; position: number; queuedAt: number; uuid: string;
@@ -41,6 +43,7 @@ export interface CapacityRequest {
   generation?: number;
   admittedAt: number;
   outcome?: 'not_started' | 'cancelled' | 'rejected';
+  capacityWaitExpiredAt?: number;
 }
 export function executionCapacityTrustedCaller(request: CapacityRequest): TrustedCaller | undefined {
   // Legacy queued forks/adopts already carry their authenticated caller in
@@ -79,6 +82,7 @@ export interface ExecutionCapacityRecord {
   pending: CapacityRequest[];
   inFlight: CapacityRequest[];
   history: CapacityRequest[];
+  hasExpiredInputs?: true;
   workerGeneration?: number;
   workerPid?: number;
   workerProcStart?: string;
@@ -114,6 +118,7 @@ const projection = (record: ExecutionCapacityRecord): ExecutionCapacityProjectio
   phase: record.phase, initiator: record.initiator, token: record.token,
   queuedAt: record.queuedAt, reason: record.reason, pendingInputs: record.pending.length,
   queuePosition: record.queueNotice?.position,
+  ...(record.hasExpiredInputs ? { hasExpiredInputs: true } : {}),
 });
 function publish(rows: Map<string, Session>, record: ExecutionCapacityRecord): void {
   const row = rows.get(record.sessionId);
@@ -156,6 +161,9 @@ function appendExecutionCapacityHistory(record: ExecutionCapacityRecord, request
   record.history.push(...requests);
   // Existing native turn/idempotency ledgers remain the stronger authority.
   record.history = retainLatestResolved(record.history, input => input.state === 'terminal' || input.outcome !== undefined);
+  if (record.hasExpiredInputs || requests.some(input => input.capacityWaitExpiredAt !== undefined)) {
+    record.hasExpiredInputs = record.history.some(input => input.capacityWaitExpiredAt !== undefined) ? true : undefined;
+  }
 }
 function trimExecutionCapacityPriorNotices(record: ExecutionCapacityRecord): void {
   if (record.priorQueueNotices) record.priorQueueNotices = retainLatestResolved(record.priorQueueNotices,
@@ -304,13 +312,15 @@ export function dequeueExecutionCapacity(args: {
       if (record.phase !== 'waiting_for_capacity' || !record.pending.length) continue;
       const v3 = record.subject?.kind === 'v3_attempt';
       const reason = !v3 && (!row || row.status !== 'active') ? 'session_closed'
-        : args.now - (record.queuedAt ?? record.pending[0].admittedAt) >= args.policy.maxWaitMs ? 'capacity_wait_expired'
+        : args.now - (record.queuedAt ?? record.pending[0].admittedAt) >= args.policy.maxWaitMs ? EXECUTION_CAPACITY_WAIT_EXPIRED
         : !v3 && record.initiator !== initiatorFor(args.botId, row!) ? 'creator_identity_changed'
         : (v3 ? args.allowedSubject && !args.allowedSubject(record, record.pending[0]) : !args.allowed(row!, record.pending[0])) ? 'permission_revoked'
         : args.policy.enabled && (perCreatorLimit(args.policy, record.creatorOpenId, record.scheduled) === 0 || args.policy.totalPerBot === 0) ? 'execution_disabled_by_limit' : undefined;
       if (reason) {
         appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const,
-          outcome: reason === 'session_closed' ? 'cancelled' as const : 'rejected' as const })));
+          outcome: reason === 'session_closed' ? 'cancelled' as const : 'rejected' as const,
+          ...(reason === EXECUTION_CAPACITY_WAIT_EXPIRED && input.state === 'prepared' ? { capacityWaitExpiredAt: args.now } : {}),
+        })));
         record.pending = [];
         record.phase = reason === 'session_closed' ? 'cancelled' : 'rejected';
         record.reason = reason;
